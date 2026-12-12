@@ -1,2 +1,7 @@
 CompileFlags:
   Add: [-xc++, -std=c++20, -I/opt/homebrew/include]
+---
+If:
+  PathMatch: tests/.*
+CompileFlags:
+  Add: [-I../src]
