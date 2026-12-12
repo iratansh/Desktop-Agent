@@ -32,12 +32,6 @@ json tool_declarations();
 // Never throws: ToolError and any std::exception become {"error": ...}.
 json dispatch_tool(const std::string& name, const json& args, Plan& plan);
 
-json list_directory(const std::string& path, Plan& plan);
-
-json create_directory(const std::string& path, Plan& plan);
-
-json move_item(const std::string& source, const std::string& destination_folder, Plan& plan);
-
 // Max entries a single list_directory returns.
 inline constexpr std::size_t kListLimit = 500;
 
