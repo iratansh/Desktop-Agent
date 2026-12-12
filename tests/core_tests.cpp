@@ -11,12 +11,20 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <iterator>
+#include <thread>
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
 
 #include "fs_ops.h"
+#include "http.h"
 #include "plan.h"
 #include "sandbox.h"
 
@@ -984,6 +992,202 @@ TEST(new_journal_path_lives_under_home_and_is_unique) {
   } else {
     ::unsetenv("HOME");
   }
+}
+
+// ---- http (against a fake server on 127.0.0.1) ------------------------------
+
+namespace {
+
+std::string http_reply(int status, const std::string& body, const std::string& extra = "") {
+  return "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Length: " + std::to_string(body.size()) +
+         "\r\n" + extra + "Connection: close\r\n\r\n" + body;
+}
+
+// Accepts ONE connection, records the request, sends a canned reply (or hangs).
+class FakeServer {
+ public:
+  explicit FakeServer(std::string reply, int hang_ms = 0) {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a);
+    ::listen(fd_, 1);
+    socklen_t len = sizeof a;
+    ::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len);
+    port_ = ntohs(a.sin_port);
+
+    thread_ = std::thread([this, reply = std::move(reply), hang_ms] {
+      const int c = ::accept(fd_, nullptr, nullptr);
+      accepted_ = true;
+      if (c < 0) return;
+      timeval tv{5, 0};
+      ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      std::string req;
+      char buf[65536];
+      std::size_t body_at = std::string::npos, want = 0;
+      while (true) {
+        const ssize_t n = ::recv(c, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<std::size_t>(n));
+        if (body_at == std::string::npos) {
+          const auto end = req.find("\r\n\r\n");
+          if (end == std::string::npos) continue;
+          body_at = end + 4;
+          std::string head = req.substr(0, end);
+          std::transform(head.begin(), head.end(), head.begin(), [](unsigned char ch) { return std::tolower(ch); });
+          const auto cl = head.find("content-length:");
+          want = cl == std::string::npos ? 0 : std::stoul(head.substr(cl + 15));
+        }
+        if (req.size() >= body_at + want) break;
+      }
+      request_ = req;
+      if (hang_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(hang_ms));
+      } else {
+        ::send(c, reply.data(), reply.size(), 0);
+      }
+      ::close(c);
+    });
+  }
+  ~FakeServer() {
+    if (!accepted_) {  // wake a thread still waiting in accept()
+      const int c = ::socket(AF_INET, SOCK_STREAM, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(static_cast<uint16_t>(port_));
+      ::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof a);
+      ::close(c);
+    }
+    if (thread_.joinable()) thread_.join();
+    ::close(fd_);
+  }
+  std::string url(const std::string& path = "/") const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
+  int port() const { return port_; }
+  bool was_contacted() const { return accepted_; }
+  // Valid once the client call has returned.
+  std::string request() {
+    if (thread_.joinable()) thread_.join();
+    return request_;
+  }
+
+ private:
+  int fd_ = -1;
+  int port_ = 0;
+  std::atomic<bool> accepted_{false};
+  std::string request_;
+  std::thread thread_;
+};
+
+template <class F>
+std::string runtime_error_message(F f) {
+  try {
+    f();
+  } catch (const std::runtime_error& e) {
+    return e.what();
+  }
+  return "<did not throw>";
+}
+
+const std::vector<std::string> kHeaders = {"Authorization: Bearer test-token", "Content-Type: application/json"};
+
+}  // namespace
+
+TEST(http_post_sends_the_right_request_and_returns_the_reply) {
+  FakeServer s(http_reply(200, "hello"));
+  const HttpResponse r = http_post(s.url("/v1/x?y=1"), kHeaders, "{\"a\":1}");
+  CHECK(r.status == 200 && r.body == "hello");
+  const std::string req = s.request();
+  CHECK(req.rfind("POST /v1/x?y=1 HTTP/1.1\r\n", 0) == 0);
+  CHECK(req.find("Authorization: Bearer test-token\r\n") != std::string::npos);
+  CHECK(req.find("Content-Type: application/json\r\n") != std::string::npos);
+  CHECK(req.find("User-Agent: desktop-agent\r\n") != std::string::npos);
+  CHECK(req.find("Expect:") == std::string::npos);
+  CHECK(req.size() >= 7 && req.compare(req.size() - 7, 7, "{\"a\":1}") == 0);
+}
+
+TEST(http_post_handles_a_large_body_without_stalling) {
+  FakeServer s(http_reply(200, "ok"));
+  const std::string big(2 << 20, 'x');  // curl only adds "Expect: 100-continue" above 1 MiB
+  const auto t0 = std::chrono::steady_clock::now();
+  const HttpResponse r = http_post(s.url(), kHeaders, big);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(r.status == 200 && r.body == "ok");
+  CHECK(s.request().size() > big.size());
+  CHECK(ms < 900);  // no "Expect: 100-continue" pause
+}
+
+TEST(http_error_statuses_are_returned_not_thrown) {
+  FakeServer s(http_reply(429, "{\"error\":\"slow down\"}"));
+  const HttpResponse r = http_post(s.url(), kHeaders, "{}");
+  CHECK(r.status == 429 && r.body == "{\"error\":\"slow down\"}");
+}
+
+TEST(http_empty_reply_body_is_fine) {
+  FakeServer s("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+  const HttpResponse r = http_post(s.url(), kHeaders, "{}");
+  CHECK(r.status == 204 && r.body.empty());
+}
+
+TEST(http_never_follows_redirects) {
+  // The token must not be forwarded to wherever a server points us.
+  FakeServer target(http_reply(200, "elsewhere"));
+  FakeServer s(http_reply(302, "", "Location: " + target.url("/steal") + "\r\n"));
+  const HttpResponse r = http_post(s.url(), kHeaders, "{}");
+  CHECK(r.status == 302);
+  CHECK(!target.was_contacted());
+}
+
+TEST(http_only_allows_https_or_loopback) {
+  FakeServer s(http_reply(200, "should never be reached"));
+  const std::string port = std::to_string(s.port());
+  for (const std::string& url : std::vector<std::string>{
+           "http://example.com/x", "http://127.0.0.1.evil.com/", "http://localhost.evil.com/",
+           "http://127.0.0.1@evil.com/", "http://127.0.0.1:" + port + "@evil.com/", "ftp://example.com/x",
+           "file:///etc/passwd", "", "example.com/x", "//example.com/x"}) {
+    const std::string msg = runtime_error_message([&] { http_post(url, kHeaders, "{}"); });
+    // Refused by the URL policy itself, not by a later DNS or connection failure.
+    CHECK(msg.find("refusing plain http") != std::string::npos || msg.find("only https") != std::string::npos);
+    CHECK(msg.find("test-token") == std::string::npos);
+  }
+  CHECK(!s.was_contacted());
+}
+
+TEST(http_refuses_header_injection) {
+  FakeServer s(http_reply(200, "x"));
+  for (const std::string& h : {std::string("X: a\r\nEvil: 1"), std::string("X: a\nEvil: 1"), std::string("")}) {
+    const std::string msg = runtime_error_message([&] { http_post(s.url(), {h}, "{}"); });
+    CHECK(msg.find("invalid header") != std::string::npos);
+  }
+  CHECK(!s.was_contacted());
+}
+
+TEST(http_connection_refused_throws_without_leaking_the_token) {
+  int port;
+  {
+    FakeServer closed(http_reply(200, ""));  // grab a free port, then release it
+    port = closed.port();
+  }
+  const std::string msg =
+      runtime_error_message([&] { http_post("http://127.0.0.1:" + std::to_string(port) + "/", kHeaders, "{}"); });
+  CHECK(msg != "<did not throw>" && msg.find("test-token") == std::string::npos);
+}
+
+TEST(http_times_out) {
+  FakeServer s("", /*hang_ms=*/2500);
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string msg = runtime_error_message([&] { http_post(s.url(), kHeaders, "{}", /*timeout_seconds=*/1); });
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(msg != "<did not throw>" && msg.find("test-token") == std::string::npos);
+  CHECK(ms >= 900 && ms < 2300);
+}
+
+TEST(http_a_truncated_reply_is_an_error_not_a_short_success) {
+  FakeServer s("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nonly a bit");
+  CHECK(runtime_error_message([&] { http_post(s.url(), kHeaders, "{}"); }) != "<did not throw>");
 }
 
 // ---- runner -----------------------------------------------------------------
