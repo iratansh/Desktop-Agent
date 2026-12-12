@@ -11,6 +11,12 @@
 #include <string>
 #include <vector>
 
+#include <cstdlib>
+#include <iterator>
+#include <nlohmann/json.hpp>
+#include <sys/stat.h>
+
+#include "fs_ops.h"
 #include "plan.h"
 #include "sandbox.h"
 
@@ -585,7 +591,400 @@ TEST(plan_describe) {
   CHECK(d.find(sb.root().string()) == std::string::npos);  // relative paths only
 }
 
-// ---- TODO: fs_ops tests (move_no_replace, execute_plan, undo) ---------------
+// ---- fs_ops -----------------------------------------------------------------
+
+namespace {
+
+using json = nlohmann::json;
+
+std::string slurp(const fs::path& p) {
+  std::ifstream f(p);
+  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+void write_text(const fs::path& p, const std::string& s) { std::ofstream(p) << s; }
+
+std::vector<json> read_journal(const fs::path& p) {
+  std::vector<json> out;
+  std::ifstream f(p);
+  for (std::string line; std::getline(f, line);) out.push_back(json::parse(line));
+  return out;
+}
+
+template <class F>
+bool throws_system_error(F f) {
+  try {
+    f();
+  } catch (const std::system_error&) {
+    return true;
+  }
+  return false;
+}
+
+// PlanFixture, but every file has distinct content so overwrites are detectable,
+// plus a place for the journal.
+struct FsFixture : PlanFixture {
+  fs::path journal = tmp.path / "journal.jsonl";
+  FsFixture() {
+    write_text(root / "a.txt", "A");
+    write_text(root / "b.png", "B");
+    write_text(root / "c.txt", "C-root");
+    write_text(root / "Docs" / "c.txt", "C-docs");
+  }
+};
+
+}  // namespace
+
+TEST(move_no_replace_moves_a_file) {
+  FsFixture f;
+  move_no_replace(f.root / "a.txt", f.root / "Docs" / "a.txt");
+  CHECK(!fs::exists(f.root / "a.txt"));
+  CHECK(slurp(f.root / "Docs" / "a.txt") == "A");
+}
+
+TEST(move_no_replace_moves_a_folder_with_contents) {
+  FsFixture f;
+  move_no_replace(f.root / "Docs", f.root / "Moved");
+  CHECK(!fs::exists(f.root / "Docs"));
+  CHECK(slurp(f.root / "Moved" / "c.txt") == "C-docs");
+}
+
+TEST(move_no_replace_never_overwrites) {
+  FsFixture f;
+  CHECK(throws_system_error([&] { move_no_replace(f.root / "c.txt", f.root / "Docs" / "c.txt"); }));
+  CHECK(slurp(f.root / "c.txt") == "C-root");
+  CHECK(slurp(f.root / "Docs" / "c.txt") == "C-docs");
+  // Not even an empty folder, which a plain rename() would silently replace.
+  fs::create_directory(f.root / "Empty");
+  CHECK(throws_system_error([&] { move_no_replace(f.root / "Docs" / "Sub", f.root / "Empty"); }));
+  CHECK(fs::exists(f.root / "Docs" / "Sub") && fs::exists(f.root / "Empty"));
+}
+
+TEST(move_no_replace_reports_other_failures) {
+  FsFixture f;
+  CHECK(throws_system_error([&] { move_no_replace(f.root / "nope", f.root / "x"); }));
+  CHECK(throws_system_error([&] { move_no_replace(f.root / "a.txt", f.root / "NoDir" / "a.txt"); }));
+  CHECK(slurp(f.root / "a.txt") == "A");
+}
+
+TEST(execute_applies_in_order_and_journals) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Images");
+  p.stage_move("b.png", "Images");
+  p.stage_move("a.txt", "Docs");
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(r.error.empty());
+  CHECK(r.applied == 3);
+  CHECK(r.journal == f.journal);
+  CHECK(slurp(f.root / "Images" / "b.png") == "B");
+  CHECK(slurp(f.root / "Docs" / "a.txt") == "A");
+  CHECK(!fs::exists(f.root / "b.png") && !fs::exists(f.root / "a.txt"));
+
+  const auto j = read_journal(f.journal);
+  CHECK(j.size() == 4);
+  CHECK(j.at(0).at("root") == sb.root().string());
+  CHECK(j.at(0).contains("created_at"));
+  CHECK((j.at(1) == json{{"op", "mkdir"}, {"path", "Images"}}));
+  CHECK((j.at(2) == json{{"op", "move"}, {"from", "b.png"}, {"to", "Images/b.png"}}));
+  CHECK((j.at(3) == json{{"op", "move"}, {"from", "a.txt"}, {"to", "Docs/a.txt"}}));
+  struct stat st;
+  CHECK(::stat(f.journal.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);  // private to the user
+}
+
+TEST(execute_empty_plan_does_nothing) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(r.error.empty() && r.applied == 0);
+  CHECK(!fs::exists(f.journal));
+}
+
+TEST(execute_moves_a_folder_with_its_contents) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("Docs", "Archive");
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(r.error.empty() && r.applied == 2);
+  CHECK(slurp(f.root / "Archive" / "Docs" / "c.txt") == "C-docs");
+  CHECK(fs::is_directory(f.root / "Archive" / "Docs" / "Sub"));
+}
+
+TEST(execute_refuses_to_overwrite_a_file_that_appeared_later) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  write_text(f.root / "Docs" / "a.txt", "SOMEONE ELSE'S");  // appears after staging
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(!r.error.empty() && r.applied == 0);
+  CHECK(slurp(f.root / "Docs" / "a.txt") == "SOMEONE ELSE'S");
+  CHECK(slurp(f.root / "a.txt") == "A");
+  CHECK(read_journal(f.journal).size() == 1);  // header only
+}
+
+TEST(execute_stops_at_the_first_failure_and_keeps_earlier_work) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  p.stage_move("b.png", "Docs");
+  p.stage_create_dir("Later");
+  write_text(f.root / "Docs" / "b.png", "BLOCKER");
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(r.applied == 1);
+  CHECK(!r.error.empty());
+  CHECK(r.error.find("b.png") != std::string::npos);
+  CHECK(r.error.find(sb.root().string()) == std::string::npos);  // relative paths only
+  CHECK(fs::exists(f.root / "Docs" / "a.txt"));                  // the first move stays done
+  CHECK(!fs::exists(f.root / "Later"));                          // nothing after the failure ran
+  CHECK(read_journal(f.journal).size() == 2);                    // header + the one applied op
+}
+
+TEST(execute_rechecks_paths_a_symlink_swapped_in_after_staging) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  write_text(f.outside / "secret.txt", "SECRET");
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  fs::remove(f.root / "a.txt");
+  fs::create_symlink(f.outside / "secret.txt", f.root / "a.txt");
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(!r.error.empty() && r.applied == 0);
+  CHECK(slurp(f.outside / "secret.txt") == "SECRET");
+  CHECK(fs::is_symlink(f.root / "a.txt"));
+  CHECK(!fs::exists(f.root / "Docs" / "a.txt"));
+}
+
+TEST(execute_rechecks_a_destination_folder_swapped_for_a_symlink) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Images");
+  p.stage_move("b.png", "Images");
+  fs::create_directory_symlink(f.outside, f.root / "Images");  // takes the name before we do
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(!r.error.empty() && r.applied == 0);
+  CHECK(fs::is_empty(f.outside));  // nothing was written through the link
+  CHECK(fs::exists(f.root / "b.png"));
+}
+
+TEST(execute_never_follows_a_folder_swapped_for_a_symlink_to_outside) {
+  // The leaf isn't a symlink, an intermediate folder is: only the sandbox
+  // re-check catches this.
+  {
+    FsFixture f;  // a file would be pulled IN from outside
+    Sandbox sb(f.root);
+    Plan p(sb, 100);
+    p.stage_move("Docs/d.txt", "");
+    write_text(f.outside / "d.txt", "OUTSIDE");
+    fs::rename(f.root / "Docs", f.tmp.path / "Docs-original");
+    fs::create_directory_symlink(f.outside, f.root / "Docs");
+    const ExecReport r = execute_plan(p, sb, f.journal);
+    CHECK(!r.error.empty() && r.applied == 0);
+    CHECK(slurp(f.outside / "d.txt") == "OUTSIDE");
+    CHECK(!fs::exists(f.root / "d.txt"));
+  }
+  {
+    FsFixture f;  // a file would be pushed OUT of the root
+    Sandbox sb(f.root);
+    Plan p(sb, 100);
+    p.stage_move("a.txt", "Docs");
+    fs::rename(f.root / "Docs", f.tmp.path / "Docs-original");
+    fs::create_directory_symlink(f.outside, f.root / "Docs");
+    const ExecReport r = execute_plan(p, sb, f.journal);
+    CHECK(!r.error.empty() && r.applied == 0);
+    CHECK(fs::is_empty(f.outside));
+    CHECK(slurp(f.root / "a.txt") == "A");
+  }
+  {
+    FsFixture f;  // a folder would be created OUTSIDE
+    Sandbox sb(f.root);
+    Plan p(sb, 100);
+    p.stage_create_dir("Docs/New");
+    fs::rename(f.root / "Docs", f.tmp.path / "Docs-original");
+    fs::create_directory_symlink(f.outside, f.root / "Docs");
+    const ExecReport r = execute_plan(p, sb, f.journal);
+    CHECK(!r.error.empty() && r.applied == 0);
+    CHECK(fs::is_empty(f.outside));
+  }
+}
+
+TEST(execute_fails_cleanly_when_the_source_vanished_or_the_folder_exists) {
+  {
+    FsFixture f;
+    Sandbox sb(f.root);
+    Plan p(sb, 100);
+    p.stage_move("a.txt", "Docs");
+    fs::remove(f.root / "a.txt");
+    const ExecReport r = execute_plan(p, sb, f.journal);
+    CHECK(!r.error.empty() && r.applied == 0);
+  }
+  {
+    FsFixture f;
+    Sandbox sb(f.root);
+    Plan p(sb, 100);
+    p.stage_create_dir("Images");
+    fs::create_directory(f.root / "Images");  // someone made it first: not silently "fine"
+    const ExecReport r = execute_plan(p, sb, f.journal);
+    CHECK(!r.error.empty() && r.applied == 0);
+  }
+}
+
+TEST(execute_will_not_run_without_a_journal) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  write_text(f.journal, "an existing journal");  // never overwritten
+  const ExecReport r = execute_plan(p, sb, f.journal);
+  CHECK(!r.error.empty() && r.applied == 0);
+  CHECK(slurp(f.journal) == "an existing journal");
+  CHECK(fs::exists(f.root / "a.txt"));  // nothing moved
+}
+
+TEST(undo_restores_everything_and_never_deletes) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  const auto before = snapshot(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Images");
+  p.stage_create_dir("Archive");
+  p.stage_move("b.png", "Images");
+  p.stage_move("a.txt", "Images");
+  p.stage_move("Docs", "Archive");
+  CHECK(execute_plan(p, sb, f.journal).error.empty());
+  CHECK(snapshot(f.root) != before);
+
+  const UndoReport u = undo_journal(f.journal);
+  CHECK(u.error.empty());
+  CHECK(u.reverted == 3);
+  CHECK((u.leftover_dirs == std::vector<std::string>{"Archive", "Images"}));  // newest first
+  auto expected = before;
+  expected.insert("Images");
+  expected.insert("Archive");
+  CHECK(snapshot(f.root) == expected);  // originals back; created folders left in place
+  CHECK(slurp(f.root / "a.txt") == "A" && slurp(f.root / "Docs" / "c.txt") == "C-docs");
+}
+
+TEST(undo_handles_a_file_moved_twice) {
+  // Only works if moves are undone newest-first.
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("a.txt", "Docs");
+  p.stage_move("Docs/a.txt", "Archive");
+  CHECK(execute_plan(p, sb, f.journal).error.empty());
+  CHECK(slurp(f.root / "Archive" / "a.txt") == "A");
+  const UndoReport u = undo_journal(f.journal);
+  CHECK(u.error.empty() && u.reverted == 2);
+  CHECK(slurp(f.root / "a.txt") == "A");
+  CHECK(!fs::exists(f.root / "Docs" / "a.txt") && !fs::exists(f.root / "Archive" / "a.txt"));
+}
+
+TEST(undo_is_safe_to_run_twice) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  p.stage_move("b.png", "Docs");
+  CHECK(execute_plan(p, sb, f.journal).error.empty());
+  fs::rename(f.root / "Docs" / "b.png", f.root / "b.png");  // the user already put one back
+  const UndoReport u = undo_journal(f.journal);
+  CHECK(u.error.empty() && u.reverted == 1);
+  const UndoReport again = undo_journal(f.journal);
+  CHECK(again.error.empty() && again.reverted == 0);
+  CHECK(slurp(f.root / "a.txt") == "A" && slurp(f.root / "b.png") == "B");
+}
+
+TEST(undo_never_overwrites) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  CHECK(execute_plan(p, sb, f.journal).error.empty());
+  write_text(f.root / "a.txt", "NEW FILE");  // the original spot is taken again
+  const UndoReport u = undo_journal(f.journal);
+  CHECK(!u.error.empty() && u.reverted == 0);
+  CHECK(slurp(f.root / "a.txt") == "NEW FILE");
+  CHECK(slurp(f.root / "Docs" / "a.txt") == "A");
+}
+
+TEST(undo_reports_an_item_that_is_gone) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  CHECK(execute_plan(p, sb, f.journal).error.empty());
+  fs::remove(f.root / "Docs" / "a.txt");
+  const UndoReport u = undo_journal(f.journal);
+  CHECK(!u.error.empty() && u.reverted == 0);
+}
+
+TEST(undo_rejects_damaged_or_tampered_journals_before_moving_anything) {
+  FsFixture f;
+  Sandbox sb(f.root);
+  const std::string root = json(sb.root().string()).dump();
+  auto run = [&](const std::string& body) {
+    write_text(f.journal, body);
+    return undo_journal(f.journal);
+  };
+  write_text(f.outside / "victim", "OUTSIDE");
+
+  // Paths that try to leave the root. Undo moves `to` back to `from`, so these
+  // would push a.txt out of the root, or pull an outside file in.
+  CHECK(!run("{\"root\":" + root + "}\n{\"op\":\"move\",\"from\":\"../outside/new.txt\",\"to\":\"a.txt\"}\n").error.empty());
+  CHECK(!fs::exists(f.outside / "new.txt") && fs::exists(f.root / "a.txt"));
+  const std::string victim = json((f.outside / "victim").string()).dump();
+  CHECK(!run("{\"root\":" + root + "}\n{\"op\":\"move\",\"from\":\"stolen.txt\",\"to\":" + victim + "}\n").error.empty());
+  CHECK(slurp(f.outside / "victim") == "OUTSIDE" && !fs::exists(f.root / "stolen.txt"));
+  // Garbage.
+  CHECK(!run("not json\n").error.empty());
+  CHECK(!run("{\"nope\":1}\n").error.empty());
+  CHECK(!run("{\"root\":" + root + "}\n{\"op\":\"bogus\"}\n").error.empty());
+  CHECK(!run("{\"root\":" + root + "}\n{\"op\":\"move\",\"from\":\"a.txt\"}\n").error.empty());
+  CHECK(!run("").error.empty());
+  CHECK(!undo_journal(f.tmp.path / "missing.jsonl").error.empty());
+  // Root that no longer exists.
+  CHECK(!run("{\"root\":\"/definitely/not/here\"}\n").error.empty());
+
+  // A good move followed by a bad line: the good one must NOT be applied.
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  fs::remove(f.journal);
+  CHECK(execute_plan(p, sb, f.journal).error.empty());
+  { std::ofstream(f.journal, std::ios::app) << "{\"op\":\"bogus\"}\n"; }
+  const UndoReport u = undo_journal(f.journal);
+  CHECK(!u.error.empty() && u.reverted == 0);
+  CHECK(fs::exists(f.root / "Docs" / "a.txt") && !fs::exists(f.root / "a.txt"));
+}
+
+TEST(new_journal_path_lives_under_home_and_is_unique) {
+  TempDir home;
+  const char* old = std::getenv("HOME");
+  const std::string saved = old ? old : "";
+  ::setenv("HOME", home.path.c_str(), 1);
+
+  const fs::path a = new_journal_path();
+  CHECK(a.parent_path() == home.path / ".desktop-agent" / "journals");
+  CHECK(fs::is_directory(a.parent_path()));
+  CHECK(a.extension() == ".jsonl");
+  CHECK(!fs::exists(a));
+  write_text(a, "taken");
+  const fs::path b = new_journal_path();
+  CHECK(a != b && b.parent_path() == a.parent_path());
+
+  if (old) {
+    ::setenv("HOME", saved.c_str(), 1);
+  } else {
+    ::unsetenv("HOME");
+  }
+}
 
 // ---- runner -----------------------------------------------------------------
 
