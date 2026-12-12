@@ -4,11 +4,14 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <algorithm>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "plan.h"
 #include "sandbox.h"
 
 using namespace da;
@@ -263,7 +266,326 @@ TEST(sandbox_is_hidden_name) {
   CHECK(!Sandbox::is_hidden_name("a.b"));
 }
 
-// ---- TODO: plan tests, fs_ops tests (move_no_replace, execute_plan, undo) -----
+// ---- plan -------------------------------------------------------------------
+
+namespace {
+
+// tmp/
+//   root/    a.txt b.png c.txt .hidden  App.app/  link -> outside/
+//            Docs/ c.txt d.txt Sub/
+//   outside/
+struct PlanFixture {
+  TempDir tmp;
+  fs::path root = tmp.path / "root";
+  fs::path outside = tmp.path / "outside";
+
+  PlanFixture() {
+    fs::create_directories(root / "Docs" / "Sub");
+    fs::create_directories(root / "App.app");
+    fs::create_directories(outside);
+    for (const char* f : {"a.txt", "b.png", "c.txt", ".hidden", "Docs/c.txt", "Docs/d.txt"}) touch(root / f);
+    fs::create_directory_symlink(outside, root / "link");
+  }
+};
+
+std::vector<Entry> ls(const Plan& p, const std::string& rel) {
+  bool truncated = false;
+  return p.list(rel, 1000, truncated);
+}
+
+const Entry* find_entry(const std::vector<Entry>& v, const std::string& name) {
+  auto it = std::find_if(v.begin(), v.end(), [&](const Entry& e) { return e.name == name; });
+  return it == v.end() ? nullptr : &*it;
+}
+
+bool has(const Plan& p, const std::string& dir, const std::string& name) {
+  return find_entry(ls(p, dir), name) != nullptr;
+}
+
+// Every path under root (symlinks not followed), to prove the disk is untouched.
+std::set<std::string> snapshot(const fs::path& root) {
+  std::set<std::string> s;
+  for (const auto& e : fs::recursive_directory_iterator(root)) s.insert(e.path().lexically_relative(root).string());
+  return s;
+}
+
+}  // namespace
+
+TEST(plan_list_shows_disk_contents) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  const auto v = ls(p, "");
+  std::vector<std::string> names;
+  for (const auto& e : v) names.push_back(e.name);
+  CHECK((names == std::vector<std::string>{"App.app", "Docs", "a.txt", "b.png", "c.txt", "link"}));  // no .hidden
+  CHECK(find_entry(v, "Docs")->type == "dir");
+  CHECK(find_entry(v, "link")->type == "symlink");
+  CHECK(find_entry(v, "a.txt")->type == "file");
+  CHECK(find_entry(v, "a.txt")->size == 1);
+  CHECK(find_entry(v, "b.png")->extension == ".png");
+  CHECK(find_entry(v, "a.txt")->modified.size() == 10);  // YYYY-MM-DD
+  CHECK(!find_entry(v, "a.txt")->staged);
+}
+
+TEST(plan_list_refuses_bad_targets) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  CHECK(throws_tool_error([&] { ls(p, "nope"); }));
+  CHECK(throws_tool_error([&] { ls(p, "a.txt"); }));  // a file
+  CHECK(throws_tool_error([&] { ls(p, ".."); }));
+  CHECK(throws_tool_error([&] { ls(p, "link"); }));  // symlink
+}
+
+TEST(plan_list_truncates) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  bool truncated = false;
+  CHECK(p.list("", 2, truncated).size() == 2);
+  CHECK(truncated);
+  CHECK(p.list("", 100, truncated).size() == 6);
+  CHECK(!truncated);
+}
+
+TEST(plan_create_dir_is_staged_not_applied) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  CHECK(!p.stage_create_dir("Images").empty());
+  CHECK(p.ops().size() == 1);
+  CHECK(p.ops()[0].kind == Op::Kind::CreateDir);
+  CHECK(p.ops()[0].dst == sb.root() / "Images");
+  const auto root_list = ls(p, "");
+  const Entry* e = find_entry(root_list, "Images");
+  CHECK(e && e->type == "dir" && e->staged);
+  CHECK(ls(p, "Images").empty());  // a new folder starts empty
+  CHECK(!fs::exists(f.root / "Images"));
+}
+
+TEST(plan_create_dir_refusals) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  for (const char* s : {"Docs", "a.txt", "Missing/Child", "", ".x", "../x", "link"})
+    CHECK(throws_tool_error([&] { p.stage_create_dir(s); }));
+  p.stage_create_dir("Images");
+  CHECK(throws_tool_error([&] { p.stage_create_dir("Images"); }));  // twice
+  CHECK(p.ops().size() == 1);                                       // refusals add nothing
+}
+
+TEST(plan_create_nested_after_parent) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Projects");
+  p.stage_create_dir("Projects/2026");
+  CHECK(has(p, "Projects", "2026"));
+  CHECK(p.ops().size() == 2);
+}
+
+TEST(plan_move_file) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  CHECK(!p.stage_move("a.txt", "Docs").empty());
+  CHECK(!has(p, "", "a.txt"));
+  const auto docs_list = ls(p, "Docs");
+  const Entry* e = find_entry(docs_list, "a.txt");
+  CHECK(e && e->staged && e->type == "file" && e->size == 1);
+  CHECK(p.ops().size() == 1);
+  CHECK(p.ops()[0].kind == Op::Kind::Move);
+  CHECK(p.ops()[0].src == sb.root() / "a.txt");
+  CHECK(p.ops()[0].dst == sb.root() / "Docs" / "a.txt");
+  CHECK(fs::exists(f.root / "a.txt") && !fs::exists(f.root / "Docs" / "a.txt"));
+}
+
+TEST(plan_move_into_new_folder) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Images");
+  p.stage_move("b.png", "Images");
+  CHECK(has(p, "Images", "b.png"));
+  CHECK(!has(p, "", "b.png"));
+}
+
+TEST(plan_move_refusals) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  CHECK(throws_tool_error([&] { p.stage_move("nope", "Docs"); }));       // source missing
+  CHECK(throws_tool_error([&] { p.stage_move("a.txt", "Nope"); }));      // destination missing
+  CHECK(throws_tool_error([&] { p.stage_move("a.txt", "b.png"); }));     // destination is a file
+  CHECK(throws_tool_error([&] { p.stage_move("c.txt", "Docs"); }));      // Docs/c.txt exists: never overwrite
+  CHECK(throws_tool_error([&] { p.stage_move("Docs/c.txt", "Docs"); })); // already there
+  CHECK(throws_tool_error([&] { p.stage_move("", "Docs"); }));           // the root itself
+  CHECK(throws_tool_error([&] { p.stage_move(".hidden", "Docs"); }));
+  CHECK(throws_tool_error([&] { p.stage_move("link", "Docs"); }));       // symlink
+  CHECK(throws_tool_error([&] { p.stage_move("../x", "Docs"); }));
+  CHECK(throws_tool_error([&] { p.stage_move("a.txt", "../outside"); }));
+  CHECK(p.empty());  // none of the refusals was recorded
+}
+
+TEST(plan_move_name_collision_with_staged_arrival) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("c.txt", "Archive");
+  p.stage_move("Docs/c.txt", "");  // c.txt is free at the root now: allowed
+  CHECK(throws_tool_error([&] { p.stage_move("c.txt", "Archive"); }));  // Archive/c.txt is taken
+  CHECK(p.ops().size() == 3);
+}
+
+TEST(plan_moved_file_leaves_its_old_path) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_move("a.txt", "Docs");
+  CHECK(throws_tool_error([&] { p.stage_move("a.txt", "Docs/Sub"); }));  // gone from the root
+  CHECK(p.ops().size() == 1);
+}
+
+TEST(plan_move_chain_and_back_home) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("a.txt", "Docs");
+  p.stage_move("Docs/a.txt", "Archive");  // moved again from where it now is
+  CHECK(p.ops()[2].src == sb.root() / "Docs" / "a.txt");
+  CHECK(has(p, "Archive", "a.txt") && !has(p, "Docs", "a.txt") && !has(p, "", "a.txt"));
+  p.stage_move("Archive/a.txt", "");  // all the way back
+  const auto root = ls(p, "");
+  CHECK(std::count_if(root.begin(), root.end(), [](const Entry& e) { return e.name == "a.txt"; }) == 1);
+  CHECK(!has(p, "Archive", "a.txt"));
+}
+
+TEST(plan_move_folder_whole) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("Docs", "Archive");
+  CHECK(!has(p, "", "Docs"));
+  const auto archive_list = ls(p, "Archive");
+  const Entry* e = find_entry(archive_list, "Docs");
+  CHECK(e && e->type == "dir" && e->staged);
+  CHECK(p.ops().back().dst == sb.root() / "Archive" / "Docs");
+}
+
+TEST(plan_folder_with_staged_changes_inside_cannot_move) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  {
+    Plan p(sb, 100);  // something moved INTO the folder
+    p.stage_create_dir("Archive");
+    p.stage_move("a.txt", "Docs");
+    CHECK(throws_tool_error([&] { p.stage_move("Docs", "Archive"); }));
+  }
+  {
+    Plan p(sb, 100);  // something moved OUT of the folder
+    p.stage_move("Docs/d.txt", "");
+    p.stage_create_dir("Archive");
+    CHECK(throws_tool_error([&] { p.stage_move("Docs", "Archive"); }));
+  }
+  {
+    Plan p(sb, 100);  // a new folder created inside it
+    p.stage_create_dir("Docs/New");
+    p.stage_create_dir("Archive");
+    CHECK(throws_tool_error([&] { p.stage_move("Docs", "Archive"); }));
+  }
+}
+
+TEST(plan_folder_cannot_move_into_itself) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  CHECK(throws_tool_error([&] { p.stage_move("Docs", "Docs"); }));
+  CHECK(throws_tool_error([&] { p.stage_move("Docs", "Docs/Sub"); }));
+  CHECK(p.empty());
+}
+
+TEST(plan_nothing_inside_a_moved_folder_can_be_referenced) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("Docs", "Archive");
+  const std::size_t before = p.ops().size();
+  CHECK(throws_tool_error([&] { ls(p, "Docs"); }));                      // old location
+  CHECK(throws_tool_error([&] { ls(p, "Archive/Docs"); }));              // new location
+  CHECK(throws_tool_error([&] { p.stage_move("Docs/d.txt", ""); }));
+  CHECK(throws_tool_error([&] { p.stage_move("Archive/Docs/d.txt", ""); }));
+  CHECK(throws_tool_error([&] { p.stage_move("a.txt", "Archive/Docs"); }));
+  CHECK(throws_tool_error([&] { p.stage_create_dir("Archive/Docs/Z"); }));
+  CHECK(throws_tool_error([&] { p.stage_move("Archive/Docs", ""); }));   // can't move it twice
+  CHECK(p.ops().size() == before);
+}
+
+TEST(plan_folder_created_by_the_plan_cannot_be_moved) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Images");
+  p.stage_create_dir("Archive");
+  CHECK(throws_tool_error([&] { p.stage_move("Images", "Archive"); }));
+}
+
+TEST(plan_recreating_a_moved_folders_path) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Archive");
+  p.stage_move("Docs", "Archive");
+  p.stage_create_dir("Docs");  // the old path is free again
+  CHECK(ls(p, "Docs").empty());  // not the old contents
+  p.stage_move("a.txt", "Docs");
+  const auto docs = ls(p, "Docs");
+  CHECK(docs.size() == 1 && docs[0].name == "a.txt");
+}
+
+TEST(plan_is_capped) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 2);
+  p.stage_create_dir("A");
+  p.stage_create_dir("B");
+  CHECK(throws_tool_error([&] { p.stage_create_dir("C"); }));
+  CHECK(throws_tool_error([&] { p.stage_move("a.txt", "A"); }));
+  CHECK(p.ops().size() == 2);
+}
+
+TEST(plan_never_touches_the_disk) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  const auto before = snapshot(f.root);
+  Plan p(sb, 100);
+  p.stage_create_dir("Images");
+  p.stage_create_dir("Archive");
+  p.stage_move("b.png", "Images");
+  p.stage_move("Docs", "Archive");
+  ls(p, "");
+  ls(p, "Images");
+  CHECK(p.ops().size() == 4);
+  CHECK(snapshot(f.root) == before);
+}
+
+TEST(plan_describe) {
+  PlanFixture f;
+  Sandbox sb(f.root);
+  Plan p(sb, 100);
+  CHECK(!p.describe().empty());
+  p.stage_create_dir("Images");
+  p.stage_move("b.png", "Images");
+  const std::string d = p.describe();
+  CHECK(d.find("Images") != std::string::npos && d.find("b.png") != std::string::npos);
+  CHECK(d.find(sb.root().string()) == std::string::npos);  // relative paths only
+}
+
+// ---- TODO: fs_ops tests (move_no_replace, execute_plan, undo) ---------------
 
 // ---- runner -----------------------------------------------------------------
 
