@@ -7,7 +7,7 @@ namespace da {
 
 Sandbox::Sandbox(const fs::path& root) {
   std::error_code ec;
-  root_ = fs::canonical(root, ec);  // resolves symlinks in the root itself, once
+  root_ = fs::canonical(root, ec);  // resolves symlinks in the root itself, once - put error in ec, don't throw
   if (ec) {
     throw std::runtime_error("cannot open root '" + root.string() + "': " + ec.message());
   }
@@ -37,7 +37,7 @@ fs::path Sandbox::resolve(const std::string& rel) const {
   fs::path out = root_;
   for (const auto& comp : p) {
     const std::string c = comp.string();
-    if (c.empty() || c == ".") continue;  // trailing slash / "./"
+    if (c.empty() || c == ".") continue;  
     if (c == "..") throw ToolError("'..' is not allowed in paths");
     if (is_hidden_name(c)) throw ToolError("hidden files and folders are off-limits");
     out /= comp;
