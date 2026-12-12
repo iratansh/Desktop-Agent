@@ -1,0 +1,7 @@
+.git
+build/
+cmake-build-*/
+.env
+.cache/
+.github/
+*.md

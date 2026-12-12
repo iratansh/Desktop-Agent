@@ -1,21 +1,59 @@
-# Compiler and flags
-CC = gcc
-CFLAGS = -Wall -Wextra -g
+# Thin wrapper around CMake. CMakeLists.txt is the source of truth for sources
+# and dependencies; 
+#
+#   make                    build (Debug)
+#   make BUILD_TYPE=Release build optimized
+#   make test               build and run the unit tests
+#   make run ARGS='"put screenshots in a Screenshots folder" --dry-run'
+#   make docker-build       build the container image
+#   make docker-run ARGS='--dry-run'
 
-TARGET = desktop_agent
-SRCS = main.cpp tools.cpp agent.cpp agent.cpp vertex_client.cpp prompts.cpp sandbox.cpp http.cpp fs_ops.cpp config.cpp
-OBJS = $(SRCS:.cpp=.o)
+BUILD_DIR  ?= build
+BUILD_TYPE ?= Debug
+JOBS       ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
+ROOT       ?= $(HOME)/Desktop
+ARGS       ?=
 
-all: $(TARGET)
+BIN   := $(BUILD_DIR)/desktop-agent
+IMAGE ?= desktop-agent
 
-# Link object files into the final executable
-$(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^
+.DEFAULT_GOAL := build
+.PHONY: build configure test run clean docker-build docker-run help
 
-%.o: %.cpp
-	$(CC) $(CFLAGS) -c $< -o $@
+help:
+	@grep -E '^#   make' Makefile | sed 's/^#   //'
+
+configure:
+	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE)
+
+build: configure
+	cmake --build $(BUILD_DIR) --parallel $(JOBS)
+
+test: build
+	ctest --test-dir $(BUILD_DIR) --output-on-failure
+
+# Loads .env (if present) so GOOGLE_CLOUD_PROJECT etc. are set.
+# Pass the goal and flags through ARGS. ROOT is the folder to organize.
+run: build
+	@set -a; [ ! -f .env ] || . ./.env; set +a; \
+	$(BIN) --root "$(ROOT)" $(ARGS)
 
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -rf $(BUILD_DIR)
 
-.PHONY: all clean
+# ---- Docker ------------------------------------------------------------------
+# The container only sees the folder you mount (ROOT -> /data). It has no gcloud,
+# so a short-lived access token is passed in from your host instead.
+# Journals live in a named volume so `--undo` still works between runs.
+
+docker-build:
+	docker build -t $(IMAGE) .
+
+docker-run:
+	@set -a; [ ! -f .env ] || . ./.env; set +a; \
+	docker run --rm -it \
+	  -e GOOGLE_CLOUD_PROJECT -e GOOGLE_CLOUD_LOCATION -e VERTEX_MODEL \
+	  -e VERTEX_ACCESS_TOKEN="$${VERTEX_ACCESS_TOKEN:-$$(gcloud auth application-default print-access-token)}" \
+	  -v "$(ROOT)":/data \
+	  -v desktop-agent-journals:/home/ubuntu/.desktop-agent \
+	  $(IMAGE) $(ARGS)
