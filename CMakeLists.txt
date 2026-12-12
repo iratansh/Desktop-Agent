@@ -12,6 +12,7 @@ endif()
 
 # ---- dependencies ----------------------------------------------------------
 find_package(CURL REQUIRED)
+find_package(Threads REQUIRED)
 
 find_package(nlohmann_json 3.11 QUIET)
 if(NOT nlohmann_json_FOUND)
@@ -51,6 +52,6 @@ da_warnings(desktop-agent)
 # ---- tests -----------------------------------------------------------------
 enable_testing()
 add_executable(core_tests tests/core_tests.cpp)
-target_link_libraries(core_tests PRIVATE da_core)
+target_link_libraries(core_tests PRIVATE da_llm Threads::Threads)  # http tests use a loopback server
 da_warnings(core_tests)
 add_test(NAME core_tests COMMAND core_tests)
