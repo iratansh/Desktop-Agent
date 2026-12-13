@@ -20,11 +20,14 @@
 #include <cstdlib>
 #include <iterator>
 #include <mutex>
+#include <optional>
+#include <sstream>
 #include <thread>
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
 
 #include "agent.h"
+#include "config.h"
 #include "fs_ops.h"
 #include "http.h"
 #include "plan.h"
@@ -1766,6 +1769,190 @@ TEST(agent_builds_up_the_history_turn_by_turn) {
   CHECK(last.size() == 5);
   const std::vector<std::string> roles = {"user", "model", "user", "model", "user"};
   for (std::size_t i = 0; i < roles.size(); ++i) CHECK(last.at(i).at("role") == roles[i]);
+}
+
+// ---- config -----------------------------------------------------------------
+
+namespace {
+
+// Saves the named environment variables and restores them afterwards.
+struct EnvGuard {
+  std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+  explicit EnvGuard(const std::vector<std::string>& names) {
+    for (const auto& n : names) {
+      const char* v = std::getenv(n.c_str());
+      saved.emplace_back(n, v ? std::optional<std::string>(v) : std::nullopt);
+      ::unsetenv(n.c_str());
+    }
+  }
+  ~EnvGuard() {
+    for (const auto& [n, v] : saved) {
+      if (v) ::setenv(n.c_str(), v->c_str(), 1);
+      else ::unsetenv(n.c_str());
+    }
+  }
+};
+
+// A clean environment with a fake $HOME.
+struct ConfigRig {
+  TempDir home;
+  EnvGuard guard{{"HOME", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "VERTEX_MODEL"}};
+  ConfigRig() { ::setenv("HOME", home.path.c_str(), 1); }
+};
+
+Config parse(std::vector<std::string> args) {
+  args.insert(args.begin(), "desktop-agent");
+  std::vector<char*> argv;
+  for (auto& a : args) argv.push_back(a.data());
+  return parse_args(static_cast<int>(argv.size()), argv.data());
+}
+
+template <class F>
+std::string config_error(F f) {
+  try {
+    f();
+  } catch (const std::invalid_argument& e) {
+    return e.what();
+  }
+  return "<did not throw>";
+}
+
+}  // namespace
+
+TEST(config_defaults) {
+  ConfigRig r;
+  const Config c = parse({"--project", "my-proj"});
+  CHECK(c.vertex.project == "my-proj" && c.vertex.location == "global" && c.vertex.model == VertexConfig().model);
+  CHECK(c.root == r.home.path / "Desktop");
+  CHECK(c.goal == kDefaultGoal);
+  CHECK(!c.dry_run && !c.assume_yes && !c.show_help && c.undo_journal.empty());
+  CHECK(c.max_turns == 30 && c.max_ops == 300);
+}
+
+TEST(config_reads_the_environment) {
+  ConfigRig r;
+  ::setenv("GOOGLE_CLOUD_PROJECT", "env-proj", 1);
+  ::setenv("GOOGLE_CLOUD_LOCATION", "us-central1", 1);
+  ::setenv("VERTEX_MODEL", "gemini-env", 1);
+  const Config c = parse({});
+  CHECK(c.vertex.project == "env-proj" && c.vertex.location == "us-central1" && c.vertex.model == "gemini-env");
+}
+
+TEST(config_flags_beat_the_environment_and_empty_variables_count_as_unset) {
+  ConfigRig r;
+  ::setenv("GOOGLE_CLOUD_PROJECT", "env-proj", 1);
+  ::setenv("GOOGLE_CLOUD_LOCATION", "", 1);
+  ::setenv("VERTEX_MODEL", "gemini-env", 1);
+  const Config c = parse({"--project", "flag-proj", "--model=flag-model"});
+  CHECK(c.vertex.project == "flag-proj" && c.vertex.model == "flag-model");
+  CHECK(c.vertex.location == "global");  // the empty variable was ignored
+}
+
+TEST(config_parses_every_option) {
+  ConfigRig r;
+  fs::create_directories(r.home.path / "Downloads");
+  const Config c = parse({"--project", "p", "--location", "europe-west4", "--model", "m", "--root",
+                          (r.home.path / "Downloads").string(), "--dry-run", "--max-turns", "7", "--max-ops=12"});
+  CHECK(c.vertex.location == "europe-west4" && c.vertex.model == "m");
+  CHECK(c.root == r.home.path / "Downloads");
+  CHECK(c.dry_run && !c.assume_yes && c.max_turns == 7 && c.max_ops == 12);
+  CHECK(parse({"--project", "p", "--yes"}).assume_yes);
+}
+
+TEST(config_builds_the_goal_from_loose_words) {
+  ConfigRig r;
+  CHECK(parse({"--project", "p", "put pdfs together"}).goal == "put pdfs together");
+  CHECK(parse({"--project", "p", "put", "pdfs", "together"}).goal == "put pdfs together");  // unquoted
+  CHECK(parse({"--project", "p", "--dry-run", "tidy", "up"}).goal == "tidy up");           // options may come anywhere
+  CHECK(parse({"--project", "p", "--", "--weird", "goal"}).goal == "--weird goal");         // after `--`
+  CHECK(parse({"--project", "p", "   "}).goal == kDefaultGoal);
+  CHECK(parse({"--project", "p", ""}).goal == kDefaultGoal);
+  CHECK(parse({"--project", "p", "  padded  "}).goal == "padded");
+  CHECK(config_error([&] { parse({"--project", "p", std::string(5000, 'x')}); }).find("too long") != std::string::npos);
+}
+
+TEST(config_numbers_must_be_whole_and_in_range) {
+  ConfigRig r;
+  for (const char* bad : {"abc", "5x", "-1", "0", "", "1.5", " 5", "99999999999999999999", "1001"}) {
+    const std::string msg = config_error([&] { parse({"--project", "p", std::string("--max-turns=") + bad}); });
+    CHECK(msg.find("--max-turns") != std::string::npos);
+  }
+  CHECK(config_error([&] { parse({"--project", "p", "--max-ops", "0"}); }).find("--max-ops") != std::string::npos);
+  CHECK(config_error([&] { parse({"--project", "p", "--max-ops", "100001"}); }).find("--max-ops") != std::string::npos);
+  CHECK(parse({"--project", "p", "--max-turns", "1000"}).max_turns == 1000);
+  CHECK(parse({"--project", "p", "--max-turns", "1"}).max_turns == 1);
+}
+
+TEST(config_reports_option_mistakes) {
+  ConfigRig r;
+  auto err = [&](std::vector<std::string> a) {
+    a.insert(a.begin(), {"--project", "p"});
+    return config_error([&] { parse(a); });
+  };
+  CHECK(err({"--bogus"}).find("unknown option '--bogus'") != std::string::npos);
+  CHECK(err({"--bogus=1"}).find("unknown option '--bogus'") != std::string::npos);
+  CHECK(err({"-x"}).find("unknown option '-x'") != std::string::npos);
+  CHECK(err({"--root"}).find("--root needs a value") != std::string::npos);
+  CHECK(err({"--model", "--dry-run"}).find("--model needs a value") != std::string::npos);
+  CHECK(err({"--model="}).find("--model needs a value") != std::string::npos);
+  CHECK(err({"--dry-run=1"}).find("does not take a value") != std::string::npos);
+  CHECK(err({"--dry-run", "--yes"}).find("contradict") != std::string::npos);
+}
+
+TEST(config_help_wins_over_everything) {
+  ConfigRig r;  // no project set, and a bad option too
+  CHECK(parse({"-h"}).show_help);
+  CHECK(parse({"--help"}).show_help);
+  CHECK(parse({"--bogus", "--max-turns", "x", "--help"}).show_help);
+  CHECK(!parse({"--project", "p", "--", "-h"}).show_help);  // after `--` it is just goal text
+  CHECK(parse({"--project", "p", "--", "-h"}).goal == "-h");
+}
+
+TEST(config_requires_a_project_except_for_help_and_undo) {
+  ConfigRig r;
+  const std::string msg = config_error([&] { parse({}); });
+  CHECK(msg.find("--project") != std::string::npos && msg.find("GOOGLE_CLOUD_PROJECT") != std::string::npos);
+  CHECK(parse({"--undo", "/some/journal.jsonl"}).undo_journal == "/some/journal.jsonl");
+}
+
+TEST(config_undo_is_exclusive) {
+  ConfigRig r;
+  CHECK(config_error([&] { parse({"--undo", "j.jsonl", "tidy up"}); }).find("--undo") != std::string::npos);
+  CHECK(config_error([&] { parse({"--undo"}); }).find("--undo needs a value") != std::string::npos);
+}
+
+TEST(config_refuses_to_organize_the_whole_machine_or_the_home_folder) {
+  ConfigRig r;
+  for (const std::string& root : {std::string("/"), r.home.path.string(), r.home.path.string() + "/", r.home.path.string() + "/Desktop/.."}) {
+    const std::string msg = config_error([&] { parse({"--project", "p", "--root", root}); });
+    CHECK(msg.find("refusing") != std::string::npos);
+  }
+  fs::create_directory_symlink(r.home.path, r.home.path / "sneaky");  // a link that points at home
+  CHECK(config_error([&] { parse({"--project", "p", "--root", (r.home.path / "sneaky").string()}); }).find("refusing") !=
+        std::string::npos);
+  CHECK(parse({"--project", "p", "--root", (r.home.path / "Desktop").string()}).root == r.home.path / "Desktop");
+  CHECK(parse({"--project", "p", "--root", "/tmp"}).root == "/tmp");  // other folders are fine
+}
+
+TEST(config_needs_a_home_folder_only_for_the_default_root) {
+  ConfigRig r;
+  ::unsetenv("HOME");
+  // getpwuid() may still find one; either way an explicit root must work.
+  CHECK(parse({"--project", "p", "--root", "/tmp"}).root == "/tmp");
+}
+
+TEST(config_usage_text_mentions_every_option_and_variable) {
+  std::ostringstream captured;
+  std::streambuf* old = std::cout.rdbuf(captured.rdbuf());
+  print_usage("/usr/local/bin/desktop-agent");
+  print_usage(nullptr);
+  std::cout.rdbuf(old);
+  const std::string text = captured.str();
+  for (const char* needle : {"--root", "--project", "--location", "--model", "--dry-run", "--yes", "--max-turns", "--max-ops",
+                             "--undo", "--help", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "VERTEX_MODEL",
+                             "VERTEX_ACCESS_TOKEN", "Usage: desktop-agent"})
+    CHECK(text.find(needle) != std::string::npos);
+  CHECK(text.find("/usr/local/bin") == std::string::npos);  // just the program name
 }
 
 // ---- runner -----------------------------------------------------------------
