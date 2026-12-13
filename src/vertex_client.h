@@ -33,7 +33,16 @@ struct VertexConfig {
   std::string project;              // GCP project id
   std::string location = "global";  // or a region like "us-central1"
   std::string model = "gemini-3.8-flash";
+
+  // Test hooks; leave at their defaults in real use.
+  std::string base_url;  // e.g. "http://127.0.0.1:8080"; empty = https://{host}
+  int backoff_ms = 1000; // first retry delay; doubles each time (1s, 2s, 4s)
 };
+
+// Project, location and model go straight into the URL. The VertexClient
+// constructor throws std::invalid_argument unless:
+//   project  [A-Za-z0-9._-]+      location  [a-z0-9-]+      model  [A-Za-z0-9._-]+
+// so none of them can add path segments, query strings or change the host.
 
 // POST https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent
 //   host = "aiplatform.googleapis.com"                 if location == "global"
