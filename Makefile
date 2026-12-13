@@ -18,7 +18,7 @@ BIN   := $(BUILD_DIR)/desktop-agent
 IMAGE ?= desktop-agent
 
 .DEFAULT_GOAL := build
-.PHONY: build configure test run clean docker-build docker-run help
+.PHONY: build configure test run clean docker-build docker-run help gcp-setup gcp-status gcp-probe gcp-teardown
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
@@ -57,3 +57,19 @@ docker-run:
 	  -v "$(ROOT)":/data \
 	  -v desktop-agent-journals:/home/ubuntu/.desktop-agent \
 	  $(IMAGE) $(ARGS)
+
+# ---- Google Cloud ------------------------------------------------------------
+# One dedicated project + billing link + Vertex AI API, using your own gcloud
+# login (no keys). Add DA_DRY_RUN=1 to preview any of these without changing anything.
+
+gcp-setup:
+	./infra/gcp.sh setup
+
+gcp-status:
+	./infra/gcp.sh status
+
+gcp-probe:
+	./infra/gcp.sh probe
+
+gcp-teardown:
+	./infra/gcp.sh teardown
