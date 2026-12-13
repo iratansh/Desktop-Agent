@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <iterator>
 #include <mutex>
@@ -27,6 +28,7 @@
 #include <sys/stat.h>
 
 #include "agent.h"
+#include "app.h"
 #include "config.h"
 #include "fs_ops.h"
 #include "http.h"
@@ -1378,6 +1380,7 @@ TEST(vertex_sends_the_request_and_parses_the_reply) {
   CHECK(reqs[0].rfind("POST /v1/projects/my-proj/locations/global/publishers/google/models/"
                       "gemini-test:generateContent HTTP/1.1\r\n", 0) == 0);
   CHECK(reqs[0].find("Authorization: Bearer tok-1\r\n") != std::string::npos);
+  CHECK(reqs[0].find("x-goog-user-project: my-proj\r\n") != std::string::npos);  // bills/quotas OUR project
   CHECK(reqs[0].find("Content-Type: application/json\r\n") != std::string::npos);
   CHECK(json::parse(reqs[0].substr(reqs[0].find("\r\n\r\n") + 4)) == kRequest);
 }
@@ -1953,6 +1956,267 @@ TEST(config_usage_text_mentions_every_option_and_variable) {
                              "VERTEX_ACCESS_TOKEN", "Usage: desktop-agent"})
     CHECK(text.find(needle) != std::string::npos);
   CHECK(text.find("/usr/local/bin") == std::string::npos);  // just the program name
+}
+
+// ---- app: the whole flow, with a scripted model ----------------------------------
+
+namespace {
+
+// Real files, a fake $HOME for the undo journals, and a token that needs no gcloud.
+struct AppRig : FsFixture {  // files hold distinct contents, so a wrong move is visible
+  EnvGuard guard{{"HOME", "VERTEX_ACCESS_TOKEN"}};
+  fs::path home = tmp.path / "home";
+  AppRig() {
+    fs::create_directories(home);
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("VERTEX_ACCESS_TOKEN", "tok", 1);
+  }
+  Config config(const ScriptedServer& s) const {
+    Config c;
+    c.vertex = test_config(s);
+    c.root = root;
+    c.goal = "tidy up";
+    return c;
+  }
+  std::vector<fs::path> journals() const {
+    std::vector<fs::path> out;
+    const fs::path dir = home / ".desktop-agent" / "journals";
+    if (fs::exists(dir)) for (const auto& e : fs::directory_iterator(dir)) out.push_back(e.path());
+    return out;
+  }
+};
+
+struct Terminal {
+  std::istringstream in;
+  std::ostringstream out, err;
+  bool interactive;
+  explicit Terminal(std::string input = "", bool tty = true) : in(std::move(input)), interactive(tty) {}
+  AppIO io() { return AppIO{in, out, err, interactive, /*verbose=*/false}; }
+};
+
+// Creates Images, moves b.png into it, then says it is done.
+std::vector<std::string> organize_script() {
+  return {model_says(json::array({fn_call("create_directory", {{"path", "Images"}}),
+                                  fn_call("move_item", {{"source", "b.png"}, {"destination_folder", "Images"}})})),
+          model_says(json::array({text_part("Moved b.png into Images.")}))};
+}
+
+// An input stream that runs `hook` the moment the program first reads from it,
+// i.e. while it is waiting for the user's answer.
+class HookedInput : public std::streambuf {
+ public:
+  HookedInput(std::function<void()> hook, std::string text) : hook_(std::move(hook)), text_(std::move(text)) {}
+
+ protected:
+  int_type underflow() override {
+    if (!ran_) {
+      ran_ = true;
+      hook_();
+      setg(text_.data(), text_.data(), text_.data() + text_.size());
+    }
+    return gptr() == egptr() ? traits_type::eof() : traits_type::to_int_type(*gptr());
+  }
+
+ private:
+  std::function<void()> hook_;
+  std::string text_;
+  bool ran_ = false;
+};
+
+}  // namespace
+
+TEST(app_dry_run_shows_the_plan_and_changes_nothing) {
+  AppRig r;
+  const auto before = snapshot(r.root);
+  ScriptedServer s(organize_script());
+  Config c = r.config(s);
+  c.dry_run = true;
+  Terminal t("y\n");
+  CHECK(run_app(c, t.io()) == kExitOk);
+  CHECK(t.out.str().find("Moved b.png into Images.") != std::string::npos);
+  CHECK(t.out.str().find("new folder  Images/") != std::string::npos);
+  CHECK(t.out.str().find("b.png  ->  Images/b.png") != std::string::npos);
+  CHECK(t.out.str().find("Dry run") != std::string::npos);
+  CHECK(t.out.str().find("[y/N]") == std::string::npos);  // never asks
+  CHECK(snapshot(r.root) == before);
+  CHECK(r.journals().empty());
+  CHECK(t.in.peek() == 'y');  // the input was never read
+}
+
+TEST(app_asks_first_then_applies_on_yes) {
+  for (const char* answer : {"y\n", "yes\n", "  YES  \n", "Y"}) {
+    AppRig r;
+    ScriptedServer s(organize_script());
+    Terminal t(answer);
+    CHECK(run_app(r.config(s), t.io()) == kExitOk);
+    CHECK(t.out.str().find("Apply these 2 changes? [y/N]") != std::string::npos);
+    CHECK(t.out.str().find("Done: applied 2 changes") != std::string::npos);
+    CHECK(slurp(r.root / "Images" / "b.png") == "B" && !fs::exists(r.root / "b.png"));
+    CHECK(r.journals().size() == 1);
+    CHECK(t.out.str().find("--undo " + r.journals().at(0).string()) != std::string::npos);
+    CHECK(read_journal(r.journals().at(0)).size() == 3);  // header + 2 operations
+  }
+}
+
+TEST(app_applies_nothing_unless_the_answer_is_yes) {
+  for (const char* answer : {"n\n", "\n", "", "maybe\n", "yess\n", "yes please\n", "no\n", "y e s\n"}) {
+    AppRig r;
+    const auto before = snapshot(r.root);
+    ScriptedServer s(organize_script());
+    Terminal t(answer);
+    CHECK(run_app(r.config(s), t.io()) == kExitOk);
+    CHECK(t.out.str().find("Cancelled. Nothing was changed.") != std::string::npos);
+    CHECK(snapshot(r.root) == before);
+    CHECK(r.journals().empty());
+  }
+}
+
+TEST(app_never_applies_without_a_terminal_unless_told_to) {
+  AppRig r;
+  const auto before = snapshot(r.root);
+  ScriptedServer s(organize_script());
+  Terminal t("y\n", /*tty=*/false);  // a "y" is waiting, but nobody is there to mean it
+  CHECK(run_app(r.config(s), t.io()) == kExitFailure);
+  CHECK(t.err.str().find("--yes") != std::string::npos);
+  CHECK(snapshot(r.root) == before);
+  CHECK(r.journals().empty());
+}
+
+TEST(app_yes_applies_without_asking) {
+  AppRig r;
+  ScriptedServer s(organize_script());
+  Config c = r.config(s);
+  c.assume_yes = true;
+  Terminal t("n\n", /*tty=*/false);
+  CHECK(run_app(c, t.io()) == kExitOk);
+  CHECK(slurp(r.root / "Images" / "b.png") == "B");
+  CHECK(t.out.str().find("[y/N]") == std::string::npos);
+  CHECK(t.in.peek() == 'n');  // never read
+}
+
+TEST(app_nothing_planned_means_nothing_to_confirm) {
+  AppRig r;
+  ScriptedServer s({model_says(json::array({text_part("Your desktop is already tidy.")}))});
+  Terminal t("y\n");
+  CHECK(run_app(r.config(s), t.io()) == kExitOk);
+  CHECK(t.out.str().find("Your desktop is already tidy.") != std::string::npos);
+  CHECK(t.out.str().find("Nothing to change.") != std::string::npos);
+  CHECK(t.out.str().find("[y/N]") == std::string::npos);
+  CHECK(r.journals().empty());
+}
+
+TEST(app_a_model_failure_applies_nothing_even_with_yes) {
+  AppRig r;
+  const auto before = snapshot(r.root);
+  ScriptedServer s({model_says(json::array({fn_call("create_directory", {{"path", "Images"}})})), http_reply(400, "bad")});
+  Config c = r.config(s);
+  c.assume_yes = true;
+  Terminal t;
+  CHECK(run_app(c, t.io()) == kExitFailure);
+  CHECK(t.err.str().find("400") != std::string::npos);
+  CHECK(t.err.str().find("nothing was applied") != std::string::npos);
+  CHECK(snapshot(r.root) == before);
+  CHECK(r.journals().empty());
+}
+
+TEST(app_a_plan_cut_short_by_the_turn_limit_is_still_reviewed) {
+  AppRig r;
+  const auto before = snapshot(r.root);
+  ScriptedServer s({model_says(json::array({fn_call("create_directory", {{"path", "Images"}})}))});
+  Config c = r.config(s);
+  c.max_turns = 1;
+  Terminal t("n\n");
+  CHECK(run_app(c, t.io()) == kExitOk);
+  CHECK(t.out.str().find("Stopped after 1 turn") != std::string::npos);
+  CHECK(t.out.str().find("new folder  Images/") != std::string::npos);
+  CHECK(t.out.str().find("[y/N]") != std::string::npos);
+  CHECK(snapshot(r.root) == before);
+}
+
+TEST(app_reports_configuration_problems_without_calling_the_model) {
+  AppRig r;
+  Config c;
+  c.vertex.project = "p";
+  c.root = r.tmp.path / "does-not-exist";
+  {
+    Terminal t;
+    CHECK(run_app(c, t.io()) == kExitFailure);
+    CHECK(t.err.str().find("error:") != std::string::npos);
+  }
+  c.root = r.root;
+  c.vertex.project = "bad/project";
+  {
+    Terminal t;
+    CHECK(run_app(c, t.io()) == kExitUsage);
+    CHECK(t.err.str().find("invalid project id") != std::string::npos);
+  }
+}
+
+TEST(app_a_change_that_appears_while_you_decide_stops_the_apply_and_can_be_undone) {
+  AppRig r;
+  ScriptedServer s({model_says(json::array({fn_call("move_item", {{"source", "a.txt"}, {"destination_folder", "Docs"}}),
+                                            fn_call("move_item", {{"source", "b.png"}, {"destination_folder", "Docs"}})})),
+                    model_says(json::array({text_part("ok")}))});
+  Config c = r.config(s);
+  // While the user is "thinking", something else takes the name b.png in Docs.
+  HookedInput hooked([&] { write_text(r.root / "Docs" / "b.png", "SOMEONE ELSE'S"); }, "y\n");
+  std::istream in(&hooked);
+  std::ostringstream out, err;
+  std::signal(SIGINT, SIG_DFL);
+  CHECK(run_app(c, AppIO{in, out, err, true, false}) == kExitFailure);
+  CHECK(std::signal(SIGINT, SIG_DFL) == SIG_DFL);  // Ctrl-C works again afterwards
+
+  CHECK(err.str().find("Applied 1 of 2") != std::string::npos);
+  CHECK(slurp(r.root / "Docs" / "b.png") == "SOMEONE ELSE'S");  // never overwritten
+  CHECK(slurp(r.root / "b.png") == "B");                         // the second move did not happen
+  CHECK(slurp(r.root / "Docs" / "a.txt") == "A");                // the first one stays done
+  CHECK(r.journals().size() == 1);
+  CHECK(err.str().find("--undo " + r.journals().at(0).string()) != std::string::npos);
+
+  Terminal t;
+  CHECK(run_undo(r.journals().at(0), t.io()) == kExitOk);
+  CHECK(t.out.str().find("Put back 1 item.") != std::string::npos);
+  CHECK(slurp(r.root / "a.txt") == "A" && !fs::exists(r.root / "Docs" / "a.txt"));
+  CHECK(slurp(r.root / "Docs" / "b.png") == "SOMEONE ELSE'S");
+}
+
+TEST(app_undo_round_trip) {
+  AppRig r;
+  const auto before = snapshot(r.root);
+  ScriptedServer s(organize_script());
+  Config c = r.config(s);
+  c.assume_yes = true;
+  Terminal t;
+  CHECK(run_app(c, t.io()) == kExitOk);
+  CHECK(snapshot(r.root) != before);
+
+  Terminal u;
+  CHECK(run_undo(r.journals().at(0), u.io()) == kExitOk);
+  CHECK(u.out.str().find("Put back 1 item.") != std::string::npos);
+  CHECK(u.out.str().find("  Images/") != std::string::npos);  // the folder it made is left for the user
+  auto expected = before;
+  expected.insert("Images");
+  CHECK(snapshot(r.root) == expected);
+  CHECK(slurp(r.root / "b.png") == "B");
+}
+
+TEST(app_passes_the_operation_cap_to_the_plan) {
+  AppRig r;
+  ScriptedServer s(organize_script());  // the model tries for 2 operations
+  Config c = r.config(s);
+  c.dry_run = true;
+  c.max_ops = 1;
+  Terminal t;
+  CHECK(run_app(c, t.io()) == kExitOk);
+  CHECK(t.out.str().find("1 change:") != std::string::npos);
+  CHECK(t.out.str().find("b.png  ->") == std::string::npos);  // the second operation was refused
+}
+
+TEST(app_undo_reports_errors) {
+  AppRig r;
+  Terminal t;
+  CHECK(run_undo(r.tmp.path / "missing.jsonl", t.io()) == kExitFailure);
+  CHECK(t.err.str().find("error:") != std::string::npos);
 }
 
 // ---- runner -----------------------------------------------------------------
