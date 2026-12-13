@@ -40,12 +40,14 @@ da_warnings(da_core)
 add_library(da_llm STATIC
   src/http.cpp
   src/vertex_client.cpp
-  src/agent.cpp)
+  src/agent.cpp
+  src/config.cpp
+  src/app.cpp)
 target_link_libraries(da_llm PUBLIC da_core CURL::libcurl)
 da_warnings(da_llm)
 
 # ---- executable ------------------------------------------------------------
-add_executable(desktop-agent src/main.cpp src/config.cpp)
+add_executable(desktop-agent src/main.cpp)
 target_link_libraries(desktop-agent PRIVATE da_llm)
 da_warnings(desktop-agent)
 
