@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "plan.h"
@@ -10,6 +11,10 @@ namespace da {
 struct AgentOptions {
   int max_turns = 30;   // model round-trips before giving up
   bool verbose = true;  // log each tool call + result to stderr
+
+  // Unset = the model's default. Gemini 3-series models are meant to run at
+  // their default temperature; lowering it can make them loop.
+  std::optional<double> temperature;
 };
 
 struct AgentResult {
@@ -25,7 +30,7 @@ struct AgentResult {
 //   "contents": [ ...history... ],
 //   "tools": [{"functionDeclarations": tool_declarations()}],
 //   "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
-//   "generationConfig": {"temperature": 0.2}
+//   "generationConfig": {"temperature": ...}      (only if opts.temperature is set)
 // }
 //
 // Each turn:
