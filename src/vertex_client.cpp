@@ -28,7 +28,7 @@ std::string trim(const std::string &s) {
 }
 
 // The token goes into an HTTP header, so anything but plain visible characters
-// is refused. The offending text is deliberately NOT echoed: it might be a secret.
+// is refused. The offending text is NOT echoed: it might be a secret.
 std::string checked_token(const std::string &raw, const std::string &source) {
   const std::string t = trim(raw);
   const bool ok = !t.empty() && t.size() <= kMaxTokenLength &&
