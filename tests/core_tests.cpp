@@ -19,14 +19,18 @@
 #include <chrono>
 #include <cstdlib>
 #include <iterator>
+#include <mutex>
 #include <thread>
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
 
+#include "agent.h"
 #include "fs_ops.h"
 #include "http.h"
 #include "plan.h"
+#include "prompts.h"
 #include "sandbox.h"
+#include "vertex_client.h"
 
 using namespace da;
 
@@ -1003,6 +1007,46 @@ std::string http_reply(int status, const std::string& body, const std::string& e
          "\r\n" + extra + "Connection: close\r\n\r\n" + body;
 }
 
+// Reads one full HTTP request (headers plus Content-Length body) from `c`.
+std::string read_http_request(int c) {
+  timeval tv{5, 0};
+  ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  std::string req;
+  char buf[65536];
+  std::size_t body_at = std::string::npos, want = 0;
+  while (true) {
+    const ssize_t n = ::recv(c, buf, sizeof buf, 0);
+    if (n <= 0) break;
+    req.append(buf, static_cast<std::size_t>(n));
+    if (body_at == std::string::npos) {
+      const auto end = req.find("\r\n\r\n");
+      if (end == std::string::npos) continue;
+      body_at = end + 4;
+      std::string head = req.substr(0, end);
+      std::transform(head.begin(), head.end(), head.begin(), [](unsigned char ch) { return std::tolower(ch); });
+      const auto cl = head.find("content-length:");
+      want = cl == std::string::npos ? 0 : std::stoul(head.substr(cl + 15));
+    }
+    if (req.size() >= body_at + want) break;
+  }
+  return req;
+}
+
+int listen_on_loopback(int& port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
+  ::listen(fd, 8);
+  socklen_t len = sizeof a;
+  ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+  port = ntohs(a.sin_port);
+  return fd;
+}
+
 // Accepts ONE connection, records the request, sends a canned reply (or hangs).
 class FakeServer {
  public:
@@ -1023,27 +1067,7 @@ class FakeServer {
       const int c = ::accept(fd_, nullptr, nullptr);
       accepted_ = true;
       if (c < 0) return;
-      timeval tv{5, 0};
-      ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-      std::string req;
-      char buf[65536];
-      std::size_t body_at = std::string::npos, want = 0;
-      while (true) {
-        const ssize_t n = ::recv(c, buf, sizeof buf, 0);
-        if (n <= 0) break;
-        req.append(buf, static_cast<std::size_t>(n));
-        if (body_at == std::string::npos) {
-          const auto end = req.find("\r\n\r\n");
-          if (end == std::string::npos) continue;
-          body_at = end + 4;
-          std::string head = req.substr(0, end);
-          std::transform(head.begin(), head.end(), head.begin(), [](unsigned char ch) { return std::tolower(ch); });
-          const auto cl = head.find("content-length:");
-          want = cl == std::string::npos ? 0 : std::stoul(head.substr(cl + 15));
-        }
-        if (req.size() >= body_at + want) break;
-      }
-      request_ = req;
+      request_ = read_http_request(c);
       if (hang_ms > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(hang_ms));
       } else {
@@ -1188,6 +1212,560 @@ TEST(http_times_out) {
 TEST(http_a_truncated_reply_is_an_error_not_a_short_success) {
   FakeServer s("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nonly a bit");
   CHECK(runtime_error_message([&] { http_post(s.url(), kHeaders, "{}"); }) != "<did not throw>");
+}
+
+// ---- vertex client ----------------------------------------------------------
+
+namespace {
+
+// Serves one canned reply per connection, in order, and records every request.
+class ScriptedServer {
+ public:
+  explicit ScriptedServer(std::vector<std::string> replies) : total_(replies.size()) {
+    fd_ = listen_on_loopback(port_);
+    thread_ = std::thread([this, replies = std::move(replies)] {
+      for (const std::string& reply : replies) {
+        const int c = ::accept(fd_, nullptr, nullptr);
+        if (c < 0) break;
+        std::string req = read_http_request(c);
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          requests_.push_back(std::move(req));
+        }
+        ::send(c, reply.data(), reply.size(), 0);
+        ::close(c);
+      }
+      done_ = true;
+    });
+  }
+  ~ScriptedServer() {
+    while (!done_) {  // unused replies: poke accept() until the thread finishes
+      const int c = ::socket(AF_INET, SOCK_STREAM, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(static_cast<uint16_t>(port_));
+      ::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof a);
+      ::close(c);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    thread_.join();
+    ::close(fd_);
+  }
+  std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+  std::vector<std::string> requests() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return requests_;
+  }
+
+ private:
+  int fd_ = -1;
+  int port_ = 0;
+  std::size_t total_;
+  std::atomic<bool> done_{false};
+  std::mutex mu_;
+  std::vector<std::string> requests_;
+  std::thread thread_;
+};
+
+// Hands out tokens[0]; every invalidate() moves on to the next one.
+struct FakeTokens : AccessTokenProvider {
+  std::vector<std::string> tokens;
+  std::size_t at = 0;
+  int invalidations = 0;
+  explicit FakeTokens(std::vector<std::string> t) : tokens(std::move(t)) {}
+  std::string token() override { return tokens[std::min(at, tokens.size() - 1)]; }
+  void invalidate() override {
+    ++invalidations;
+    ++at;
+  }
+};
+
+VertexConfig test_config(const ScriptedServer& s) {
+  VertexConfig c;
+  c.project = "my-proj";
+  c.model = "gemini-test";
+  c.base_url = s.base_url();
+  c.backoff_ms = 1;
+  return c;
+}
+
+const std::string kOk = http_reply(200, "{\"candidates\":[{\"ok\":true}]}");
+const json kRequest = {{"contents", json::array({{{"role", "user"}, {"parts", json::array({{{"text", "hi"}}})}}})}};
+
+// Temporarily replaces PATH (and clears VERTEX_ACCESS_TOKEN) so `gcloud` is a script we control.
+struct FakeGcloud {
+  TempDir dir;
+  fs::path counter = dir.path / "calls";
+  std::string saved_path, saved_token;
+  bool had_path = false, had_token = false;
+
+  explicit FakeGcloud(const std::string& script_body) {
+    if (const char* p = std::getenv("PATH")) { had_path = true; saved_path = p; }
+    if (const char* t = std::getenv("VERTEX_ACCESS_TOKEN")) { had_token = true; saved_token = t; }
+    ::unsetenv("VERTEX_ACCESS_TOKEN");
+    const fs::path script = dir.path / "gcloud";
+    write_text(script, "#!/bin/sh\n[ \"$*\" = \"auth application-default print-access-token\" ] || exit 3\n"
+                       "echo x >> '" + counter.string() + "'\n" + script_body + "\n");
+    fs::permissions(script, fs::perms::owner_all);
+    ::setenv("PATH", (dir.path.string() + ":/usr/bin:/bin").c_str(), 1);
+  }
+  ~FakeGcloud() {
+    if (had_path) ::setenv("PATH", saved_path.c_str(), 1);
+    if (had_token) ::setenv("VERTEX_ACCESS_TOKEN", saved_token.c_str(), 1);
+    else ::unsetenv("VERTEX_ACCESS_TOKEN");
+  }
+  int calls() const {
+    std::ifstream f(counter);
+    int n = 0;
+    for (std::string line; std::getline(f, line);) ++n;
+    return n;
+  }
+};
+
+}  // namespace
+
+TEST(vertex_builds_the_endpoint) {
+  FakeTokens t({"tok"});
+  VertexConfig c;
+  c.project = "my-proj";
+  c.model = "gemini-3.8-flash";
+  CHECK(VertexClient(c, t).endpoint() ==
+        "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/"
+        "gemini-3.8-flash:generateContent");
+  c.location = "us-central1";
+  CHECK(VertexClient(c, t).endpoint() ==
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/"
+        "google/models/gemini-3.8-flash:generateContent");
+  c.base_url = "http://127.0.0.1:9/";  // trailing slash tolerated
+  CHECK(VertexClient(c, t).endpoint().rfind("http://127.0.0.1:9/v1/projects/", 0) == 0);
+}
+
+TEST(vertex_rejects_values_that_could_change_the_url) {
+  FakeTokens t({"tok"});
+  auto bad = [&](std::string project, std::string location, std::string model) {
+    VertexConfig c;
+    c.project = std::move(project);
+    c.location = std::move(location);
+    c.model = std::move(model);
+    try {
+      VertexClient client(c, t);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  CHECK(!bad("p", "global", "m"));
+  for (const char* project : {"", "a/b", "a?x=1", "a#b", "a b", "a@b", "a:b", "a\nb", "../x"})
+    CHECK(bad(project, "global", "m"));
+  for (const char* location : {"", "evil.com/x", "evil.com", "US_CENTRAL", "a b", "a/b", "a@b", "-x.y"})
+    CHECK(bad("p", location, "m"));
+  for (const char* model : {"", "a:b", "a/b", "..", ".", "a?b", "a b", "m:generateContent/../x"})
+    CHECK(bad("p", "global", model));
+}
+
+TEST(vertex_sends_the_request_and_parses_the_reply) {
+  ScriptedServer s({kOk});
+  FakeTokens t({"tok-1"});
+  VertexClient client(test_config(s), t);
+  const json r = client.generate_content(kRequest);
+  CHECK(r.at("candidates").at(0).at("ok") == true);
+  const auto reqs = s.requests();
+  CHECK(reqs.size() == 1);
+  CHECK(reqs[0].rfind("POST /v1/projects/my-proj/locations/global/publishers/google/models/"
+                      "gemini-test:generateContent HTTP/1.1\r\n", 0) == 0);
+  CHECK(reqs[0].find("Authorization: Bearer tok-1\r\n") != std::string::npos);
+  CHECK(reqs[0].find("Content-Type: application/json\r\n") != std::string::npos);
+  CHECK(json::parse(reqs[0].substr(reqs[0].find("\r\n\r\n") + 4)) == kRequest);
+}
+
+TEST(vertex_retries_throttling_and_server_errors_then_succeeds) {
+  ScriptedServer s({http_reply(429, "slow"), http_reply(503, "busy"), http_reply(500, "oops"), kOk});
+  FakeTokens t({"tok"});
+  VertexClient client(test_config(s), t);
+  CHECK(client.generate_content(kRequest).contains("candidates"));
+  CHECK(s.requests().size() == 4);
+  CHECK(t.invalidations == 0);
+}
+
+TEST(vertex_gives_up_after_three_retries) {
+  ScriptedServer s({http_reply(429, "a"), http_reply(429, "b"), http_reply(429, "c"), http_reply(429, "d")});
+  FakeTokens t({"tok"});
+  VertexClient client(test_config(s), t);
+  const std::string msg = runtime_error_message([&] { client.generate_content(kRequest); });
+  CHECK(msg.find("429") != std::string::npos);
+  CHECK(s.requests().size() == 4);  // the first try plus three retries
+}
+
+TEST(vertex_backs_off_exponentially) {
+  ScriptedServer s({http_reply(503, ""), http_reply(503, ""), http_reply(503, ""), kOk});
+  FakeTokens t({"tok"});
+  VertexConfig c = test_config(s);
+  c.backoff_ms = 100;  // waits 100 + 200 + 400 ms
+  VertexClient client(c, t);
+  const auto t0 = std::chrono::steady_clock::now();
+  client.generate_content(kRequest);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(ms >= 650 && ms < 1500);
+}
+
+TEST(vertex_refreshes_the_token_once_on_401) {
+  ScriptedServer s({http_reply(401, "expired"), kOk});
+  FakeTokens t({"old", "new"});
+  VertexClient client(test_config(s), t);
+  CHECK(client.generate_content(kRequest).contains("candidates"));
+  const auto reqs = s.requests();
+  CHECK(reqs.size() == 2);
+  CHECK(reqs[0].find("Bearer old\r\n") != std::string::npos);
+  CHECK(reqs[1].find("Bearer new\r\n") != std::string::npos);
+  CHECK(t.invalidations == 1);
+}
+
+TEST(vertex_does_not_loop_on_repeated_401) {
+  ScriptedServer s({http_reply(401, "no"), http_reply(401, "still no")});
+  FakeTokens t({"old", "new", "newer"});
+  VertexClient client(test_config(s), t);
+  const std::string msg = runtime_error_message([&] { client.generate_content(kRequest); });
+  CHECK(msg.find("401") != std::string::npos && msg.find("gcloud auth application-default login") != std::string::npos);
+  CHECK(s.requests().size() == 2);
+  CHECK(t.invalidations == 1);
+}
+
+TEST(vertex_stops_at_once_when_a_401_token_cannot_be_refreshed) {
+  ScriptedServer s({http_reply(401, "no")});
+  FakeTokens t({"fixed"});  // invalidate() hands back the same token
+  VertexClient client(test_config(s), t);
+  CHECK(runtime_error_message([&] { client.generate_content(kRequest); }).find("401") != std::string::npos);
+  CHECK(s.requests().size() == 1);
+}
+
+TEST(vertex_other_errors_are_not_retried_and_show_the_reason) {
+  for (int status : {400, 403, 404}) {
+    ScriptedServer s({http_reply(status, "{\"error\":{\"message\":\"the real reason\"}}")});
+    FakeTokens t({"tok"});
+    VertexClient client(test_config(s), t);
+    const std::string msg = runtime_error_message([&] { client.generate_content(kRequest); });
+    CHECK(msg.find(std::to_string(status)) != std::string::npos);
+    CHECK(msg.find("the real reason") != std::string::npos);
+    CHECK(msg.find("tok") == std::string::npos);
+    CHECK(s.requests().size() == 1);
+  }
+  ScriptedServer s({http_reply(403, "x")});
+  FakeTokens t({"tok"});
+  CHECK(runtime_error_message([&] { VertexClient(test_config(s), t).generate_content(kRequest); }).find("not enabled") !=
+        std::string::npos);
+}
+
+TEST(vertex_truncates_huge_error_bodies) {
+  ScriptedServer s({http_reply(400, std::string(100000, 'x'))});
+  FakeTokens t({"tok"});
+  VertexClient client(test_config(s), t);
+  const std::string msg = runtime_error_message([&] { client.generate_content(kRequest); });
+  CHECK(msg.size() < 700);
+}
+
+TEST(vertex_a_200_that_is_not_json_is_an_error) {
+  ScriptedServer s({http_reply(200, "<html>captive portal</html>")});
+  FakeTokens t({"tok"});
+  VertexClient client(test_config(s), t);
+  CHECK(runtime_error_message([&] { client.generate_content(kRequest); }).find("not valid JSON") != std::string::npos);
+}
+
+TEST(vertex_survives_file_names_that_are_not_utf8) {
+  ScriptedServer s({kOk});
+  FakeTokens t({"tok"});
+  VertexClient client(test_config(s), t);
+  const json req = {{"name", std::string("bad\xff\xfe.txt")}};
+  CHECK(client.generate_content(req).contains("candidates"));
+  const auto reqs = s.requests();
+  CHECK(reqs.size() == 1 && json::parse(reqs[0].substr(reqs[0].find("\r\n\r\n") + 4)).contains("name"));
+}
+
+// ---- gcloud token provider (a fake `gcloud` script on PATH) -------------------
+
+TEST(gcloud_provider_runs_the_right_command_and_caches) {
+  FakeGcloud g("");  // the script needs its own counter path, so it is rewritten below
+  write_text(g.dir.path / "gcloud",
+             "#!/bin/sh\n[ \"$*\" = \"auth application-default print-access-token\" ] || exit 3\n"
+             "echo x >> '" + g.counter.string() + "'\n"
+             "echo \"ya29.token-$(wc -l < '" + g.counter.string() + "' | tr -d ' ')\"\n");
+  GcloudTokenProvider p;
+  CHECK(p.token() == "ya29.token-1");
+  CHECK(p.token() == "ya29.token-1");  // cached
+  CHECK(g.calls() == 1);
+  p.invalidate();
+  CHECK(p.token() == "ya29.token-2");  // refreshed
+  CHECK(g.calls() == 2);
+}
+
+TEST(gcloud_provider_prefers_the_environment_variable) {
+  FakeGcloud g("echo from-gcloud");
+  ::setenv("VERTEX_ACCESS_TOKEN", "  env.token-123 \n", 1);
+  GcloudTokenProvider p;
+  CHECK(p.token() == "env.token-123");  // trimmed
+  p.invalidate();
+  CHECK(p.token() == "env.token-123");
+  CHECK(g.calls() == 0);
+}
+
+TEST(gcloud_provider_failure_says_how_to_log_in) {
+  FakeGcloud g("exit 1");
+  GcloudTokenProvider p;
+  const std::string msg = runtime_error_message([&] { p.token(); });
+  CHECK(msg.find("gcloud auth application-default login") != std::string::npos);
+}
+
+TEST(gcloud_provider_missing_gcloud_says_how_to_log_in) {
+  TempDir empty;
+  FakeGcloud g("exit 0");
+  fs::remove(g.dir.path / "gcloud");
+  GcloudTokenProvider p;
+  CHECK(runtime_error_message([&] { p.token(); }).find("gcloud auth application-default login") != std::string::npos);
+}
+
+TEST(gcloud_provider_rejects_unusable_output_without_echoing_it) {
+  for (const char* body : {"echo SECRET-first; echo SECRET-second", "echo 'SECRET with spaces'", "true", "echo; echo",
+                           "printf 'SECRET\\001ctrl'"}) {
+    FakeGcloud g(body);
+    GcloudTokenProvider p;
+    const std::string msg = runtime_error_message([&] { p.token(); });
+    CHECK(msg != "<did not throw>");
+    CHECK(msg.find("SECRET") == std::string::npos);
+  }
+  FakeGcloud g("head -c 20000 /dev/zero | tr '\\0' 'a'");  // absurdly long
+  GcloudTokenProvider p;
+  CHECK(runtime_error_message([&] { p.token(); }) != "<did not throw>");
+}
+
+// ---- agent (real VertexClient + Plan, scripted model) -----------------------
+
+namespace {
+
+json fn_call(const std::string& name, json args = json::object(), const std::string& id = "") {
+  json fc = json::object();
+  fc["name"] = name;
+  fc["args"] = std::move(args);
+  if (!id.empty()) fc["id"] = id;
+  return json{{"functionCall", fc}};
+}
+
+json text_part(const std::string& t, bool thought = false) {
+  json p = json{{"text", t}};
+  if (thought) p["thought"] = true;
+  return p;
+}
+
+// What the model "says": a generateContent reply with these parts.
+std::string model_says(const json& parts, const std::string& finish = "STOP") {
+  json cand = json::object();
+  cand["content"] = json{{"role", "model"}, {"parts", parts}};
+  cand["finishReason"] = finish;
+  json body = json::object();
+  body["candidates"] = json::array({cand});
+  return http_reply(200, body.dump());
+}
+
+json request_body(const std::string& raw) { return json::parse(raw.substr(raw.find("\r\n\r\n") + 4)); }
+
+struct AgentRig : PlanFixture {
+  Sandbox sb{root};
+  Plan plan{sb, 100};
+  FakeTokens tokens{std::vector<std::string>{"tok"}};
+  AgentOptions opts = [] {
+    AgentOptions o;
+    o.verbose = false;
+    return o;
+  }();
+};
+
+}  // namespace
+
+TEST(agent_runs_the_tool_loop_and_returns_the_summary) {
+  AgentRig r;
+  const auto before = snapshot(r.root);
+  ScriptedServer s({model_says(json::array({fn_call("create_directory", {{"path", "Images"}}),
+                                            fn_call("move_item", {{"source", "b.png"}, {"destination_folder", "Images"}})})),
+                    model_says(json::array({text_part("All done.\n")}))});
+  VertexClient client(test_config(s), r.tokens);
+  const AgentResult res = Agent(client, r.plan, r.opts).run("tidy up");
+
+  CHECK(res.summary == "All done.");
+  CHECK(res.turns == 2 && !res.hit_turn_limit);
+  CHECK(r.plan.ops().size() == 2);
+  CHECK(snapshot(r.root) == before);  // staged only
+
+  const auto reqs = s.requests();
+  CHECK(reqs.size() == 2);
+  const json first = request_body(reqs.at(0));
+  CHECK(first.at("contents").size() == 1);
+  CHECK(first.at("contents").at(0).at("role") == "user");
+  CHECK(first.at("contents").at(0).at("parts").at(0).at("text") == "tidy up");
+  CHECK(first.at("systemInstruction").at("parts").at(0).at("text") == kSystemPrompt);
+  std::set<std::string> tools;
+  for (const auto& d : first.at("tools").at(0).at("functionDeclarations")) tools.insert(d.at("name"));
+  CHECK((tools == std::set<std::string>{"list_directory", "create_directory", "move_item"}));
+  CHECK(first.at("toolConfig").at("functionCallingConfig").at("mode") == "AUTO");
+  CHECK(!first.contains("generationConfig"));  // the model's default temperature
+
+  const json second = request_body(reqs.at(1));
+  const json& hist = second.at("contents");
+  CHECK(hist.size() == 3);
+  CHECK(hist.at(1).at("role") == "model");
+  CHECK(hist.at(2).at("role") == "user");
+  const json& answers = hist.at(2).at("parts");
+  CHECK(answers.size() == 2);
+  CHECK(answers.at(0).at("functionResponse").at("name") == "create_directory");
+  CHECK(answers.at(0).at("functionResponse").at("response").contains("result"));
+  CHECK(answers.at(1).at("functionResponse").at("name") == "move_item");
+  CHECK(answers.at(1).at("functionResponse").at("response").at("result").get<std::string>().find("b.png") !=
+        std::string::npos);
+}
+
+TEST(agent_keeps_the_models_reply_exactly_including_thought_signatures) {
+  AgentRig r;
+  json call = fn_call("list_directory");
+  call["thoughtSignature"] = "sig-abc==";
+  ScriptedServer s({model_says(json::array({call})), model_says(json::array({text_part("ok")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  const json sent_back = request_body(s.requests().at(1)).at("contents").at(1);
+  CHECK(sent_back.at("role") == "model");
+  CHECK(sent_back.at("parts").at(0) == call);
+}
+
+TEST(agent_gives_a_reply_without_a_role_the_model_role) {
+  AgentRig r;
+  const std::string no_role =
+      http_reply(200, "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"list_directory\"}}]}}]}");
+  ScriptedServer s({no_role, model_says(json::array({text_part("ok")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  CHECK(request_body(s.requests().at(1)).at("contents").at(1).at("role") == "model");
+}
+
+TEST(agent_echoes_function_call_ids) {
+  AgentRig r;
+  ScriptedServer s({model_says(json::array({fn_call("list_directory", json::object(), "call-7")})),
+                    model_says(json::array({text_part("ok")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  const json answer = request_body(s.requests().at(1)).at("contents").at(2).at("parts").at(0).at("functionResponse");
+  CHECK(answer.at("id") == "call-7");
+}
+
+TEST(agent_summary_skips_thought_parts) {
+  AgentRig r;
+  ScriptedServer s({model_says(json::array({text_part("secret reasoning", true), text_part("Moved "), text_part("two files.")}))});
+  VertexClient client(test_config(s), r.tokens);
+  CHECK(Agent(client, r.plan, r.opts).run("go").summary == "Moved two files.");
+}
+
+TEST(agent_tool_errors_go_back_to_the_model_instead_of_aborting) {
+  AgentRig r;
+  ScriptedServer s({model_says(json::array({fn_call("move_item", {{"source", "../etc/passwd"}, {"destination_folder", "Docs"}}),
+                                            fn_call("rm", {{"path", "a.txt"}}),
+                                            fn_call("move_item", {{"source", 5}}),
+                                            fn_call("list_directory", {{"path", "nope"}})})),
+                    model_says(json::array({text_part("gave up on those")}))});
+  VertexClient client(test_config(s), r.tokens);
+  const AgentResult res = Agent(client, r.plan, r.opts).run("go");
+  CHECK(res.summary == "gave up on those" && res.turns == 2);
+  CHECK(r.plan.empty());
+  const json second = request_body(s.requests().at(1));
+  const json& answers = second.at("contents").at(2).at("parts");
+  CHECK(answers.size() == 4);
+  for (const auto& a : answers) CHECK(a.at("functionResponse").at("response").contains("error"));
+  CHECK(answers.at(1).at("functionResponse").at("response").at("error").get<std::string>().find("unknown tool") !=
+        std::string::npos);
+}
+
+TEST(agent_accepts_a_call_without_args) {
+  AgentRig r;
+  json call = json{{"functionCall", {{"name", "list_directory"}}}};
+  ScriptedServer s({model_says(json::array({call})), model_says(json::array({text_part("ok")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  const json response = request_body(s.requests().at(1)).at("contents").at(2).at("parts").at(0).at("functionResponse").at("response");
+  CHECK(response.at("entries").size() == 6);
+}
+
+TEST(agent_stops_at_the_turn_limit_and_keeps_the_plan) {
+  AgentRig r;
+  r.opts.max_turns = 3;
+  ScriptedServer s({model_says(json::array({fn_call("create_directory", {{"path", "A"}})})),
+                    model_says(json::array({fn_call("create_directory", {{"path", "B"}})})),
+                    model_says(json::array({fn_call("create_directory", {{"path", "C"}})}))});
+  VertexClient client(test_config(s), r.tokens);
+  const AgentResult res = Agent(client, r.plan, r.opts).run("go");
+  CHECK(res.hit_turn_limit && res.turns == 3);
+  CHECK(res.summary.find("3 turns") != std::string::npos);
+  CHECK(r.plan.ops().size() == 3);
+  CHECK(s.requests().size() == 3);
+}
+
+TEST(agent_skips_calls_beyond_the_per_turn_cap) {
+  AgentRig r;
+  json calls = json::array();
+  for (int i = 0; i < 55; ++i) calls.push_back(fn_call("list_directory"));
+  ScriptedServer s({model_says(calls), model_says(json::array({text_part("ok")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  const json second = request_body(s.requests().at(1));
+  const json& answers = second.at("contents").at(2).at("parts");
+  CHECK(answers.size() == 55);  // every call still gets an answer
+  CHECK(answers.at(49).at("functionResponse").at("response").contains("entries"));
+  for (int i = 50; i < 55; ++i) {
+    CHECK(answers.at(i).at("functionResponse").at("response").at("error").get<std::string>().find("too many") !=
+          std::string::npos);
+  }
+}
+
+TEST(agent_passes_the_temperature_only_when_set) {
+  AgentRig r;
+  r.opts.temperature = 0.3;
+  ScriptedServer s({model_says(json::array({text_part("ok")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  CHECK(request_body(s.requests().at(0)).at("generationConfig").at("temperature") == 0.3);
+}
+
+TEST(agent_explains_an_empty_or_blocked_reply) {
+  auto run_with = [](const std::string& reply) {
+    AgentRig r;
+    ScriptedServer s({reply});
+    VertexClient client(test_config(s), r.tokens);
+    return runtime_error_message([&] { Agent(client, r.plan, r.opts).run("go"); });
+  };
+  CHECK(run_with(http_reply(200, "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}")).find("blocked (SAFETY)") != std::string::npos);
+  CHECK(run_with(http_reply(200, "{\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}")).find("MALFORMED_FUNCTION_CALL") !=
+        std::string::npos);
+  CHECK(run_with(http_reply(200, "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}]}")).find("STOP") !=
+        std::string::npos);
+  CHECK(run_with(http_reply(200, "{}")).find("no candidates") != std::string::npos);
+}
+
+TEST(agent_surfaces_model_errors_and_keeps_work_staged_so_far) {
+  AgentRig r;
+  ScriptedServer s({model_says(json::array({fn_call("create_directory", {{"path", "Images"}})})), http_reply(400, "bad request")});
+  VertexClient client(test_config(s), r.tokens);
+  CHECK(runtime_error_message([&] { Agent(client, r.plan, r.opts).run("go"); }).find("400") != std::string::npos);
+  CHECK(r.plan.ops().size() == 1);  // the caller can still show what was staged
+}
+
+TEST(agent_builds_up_the_history_turn_by_turn) {
+  AgentRig r;
+  ScriptedServer s({model_says(json::array({fn_call("list_directory")})), model_says(json::array({fn_call("list_directory", {{"path", "Docs"}})})),
+                    model_says(json::array({text_part("done")}))});
+  VertexClient client(test_config(s), r.tokens);
+  Agent(client, r.plan, r.opts).run("go");
+  const auto reqs = s.requests();
+  CHECK(reqs.size() == 3);
+  CHECK(request_body(reqs[0]).at("contents").size() == 1);
+  CHECK(request_body(reqs[1]).at("contents").size() == 3);
+  const json last = request_body(reqs[2]).at("contents");
+  CHECK(last.size() == 5);
+  const std::vector<std::string> roles = {"user", "model", "user", "model", "user"};
+  for (std::size_t i = 0; i < roles.size(); ++i) CHECK(last.at(i).at("role") == roles[i]);
 }
 
 // ---- runner -----------------------------------------------------------------
