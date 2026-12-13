@@ -118,7 +118,13 @@ json VertexClient::generate_content(const json &request) {
   for (int attempt = 0;;) {
     const std::string token = tokens_.token();
     const HttpResponse r = http_post(
-        endpoint_, {"Authorization: Bearer " + token, "Content-Type: application/json"}, body);
+        endpoint_,
+        {"Authorization: Bearer " + token, "Content-Type: application/json",
+         // Tokens from `gcloud auth application-default login` carry no project of their own, and
+         // Vertex AI refuses them without a quota/billing project. Name ours explicitly so this
+         // doesn't depend on whatever project the local ADC file happens to point at.
+         "x-goog-user-project: " + cfg_.project},
+        body);
 
     if (r.status == 200) {
       try {
